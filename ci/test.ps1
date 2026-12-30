@@ -73,7 +73,7 @@ function SaveSql($sql, $base, $extra) {
   return (C -H 'X-QS-Tool: 1' -w '|http=%{http_code}' @extra --data-binary "@$tmp\w.sql" "http://127.0.0.1:$($script:port)/api/save?base=$base")
 }
 function Rev { try { return [int]((C "http://127.0.0.1:$($script:port)/api/rev") | ConvertFrom-Json).rev } catch { return -1 } }
-$seed = "BEGIN;DELETE FROM warehouses;INSERT INTO warehouses (id,name) VALUES (1,'$NAME_WH');INSERT INTO persons (id,name,type) VALUES (1,'$NAME_PE','customer');INSERT INTO items (code,name,grp,w_iqd) VALUES ('T1','$NAME_IT','G',1500);COMMIT;"
+$seed = "BEGIN;DELETE FROM warehouses;DELETE FROM persons;DELETE FROM items;INSERT INTO warehouses (id,name) VALUES (1,'$NAME_WH');INSERT INTO persons (id,name,type) VALUES (1,'$NAME_PE','customer');INSERT INTO items (code,name,grp,w_iqd) VALUES ('T1','$NAME_IT','G',1500);COMMIT;"
 
 # ---------- environment ----------
 $ld = Get-Command sqllocaldb -ErrorAction SilentlyContinue
@@ -125,7 +125,7 @@ try {
     Ok ($ln.Contains($NAME_PE) -and $ln.Contains($NAME_IT) -and $ln.Contains($NAME_WH)) 'all old data is there after the upgrade (customer, item, warehouse)'
     Info ("load JSON byte-identical old vs new: " + ((Get-FileHash "$tmp\load-old.json").Hash -eq (Get-FileHash "$tmp\load-new.json").Hash))
     Ok ((Rev) -eq 1) 'revision number kept (1)'
-    $s = SaveSql "BEGIN;INSERT INTO warehouses (id,name) VALUES (2,'after-upgrade');COMMIT;" 1 @(); Ok ($s -match '"rev":2') "save works after the upgrade: $s"
+    $s = SaveSql "BEGIN;DELETE FROM warehouses;INSERT INTO warehouses (id,name) VALUES (1,'$NAME_WH');INSERT INTO warehouses (id,name) VALUES (2,'after-upgrade');COMMIT;" 1 @(); Ok ($s -match '"rev":2') "save works after the upgrade: $s"
     Ok (Test-Path "$($script:dataDir)\qistas-id.txt") 'identity file qistas-id.txt was added beside the settings file'
     if (Test-Path "$($script:dataDir)\qistas-id.txt") { Get-Content "$($script:dataDir)\qistas-id.txt" -Encoding UTF8 | ForEach-Object { W "  id: $_" } }
   }
@@ -169,7 +169,7 @@ try {
     # backup + restore
     $bk = C -X POST "http://127.0.0.1:$p/api/bak/create"; $bn = [regex]::Match($bk, '[A-Za-z0-9_-]+\.qbk').Value; W "backup: $bk"
     Ok ($bn -ne '' -and (Test-Path "$root\Backups\$bn")) 'backup file is inside the single folder (Backups)'
-    $null = SaveSql "BEGIN;INSERT INTO warehouses (id,name) VALUES (9,'after-backup');COMMIT;" 1 @()
+    $null = SaveSql "BEGIN;DELETE FROM warehouses;INSERT INTO warehouses (id,name) VALUES (9,'after-backup');COMMIT;" 1 @()
     $rs = C -X POST "http://127.0.0.1:$p/api/bak/restore?name=$bn"; W "restore: $rs"
     $lj = C "http://127.0.0.1:$p/api/load"; Ok ($lj.Contains($NAME_PE) -and -not $lj.Contains('after-backup')) 'restore brings back the state at backup time'
     # window closed: server must stay (tray icon)
@@ -203,7 +203,7 @@ try {
         $cl = "http://127.0.0.1:$($T.CPort)"
         $rv = [int]((& $curl -s @ck "$cl/api/rev" | ConvertFrom-Json).rev); Info "revision seen through the client: $rv"
         Ok ((& $curl -s --compressed @ck "$cl/api/load").Contains($NAME_PE)) 'client reads the main device data'
-        [IO.File]::WriteAllText("$tmp\c.sql", "BEGIN;INSERT INTO warehouses (id,name) VALUES (5,'from-client');COMMIT;", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText("$tmp\c.sql", "BEGIN;DELETE FROM warehouses;INSERT INTO warehouses (id,name) VALUES (5,'from-client');COMMIT;", (New-Object Text.UTF8Encoding($false)))
         $s1 = & $curl -s @ck --data-binary "@$tmp\c.sql" "$cl/api/save?base=$rv"; W "save from client: $s1"
         Ok ($s1 -match ('"rev":' + ($rv + 1))) 'save from the client works'
         Ok ((Code "$cl/api/save?base=$rv" ($ck + @('--data-binary', "@$tmp\c.sql"))) -eq '409') 'stale save from the client is refused (409)'
