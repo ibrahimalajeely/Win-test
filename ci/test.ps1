@@ -48,9 +48,10 @@ function KillHost {
   $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Port) -and $sw.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 250 }; Start-Sleep 1
 }
 function RunSetup($exe, $a, $logname) {
+  $lf = Join-Path $env:TEMP $logname; Remove-Item $lf -ErrorAction SilentlyContinue
   $p = Start-Process $exe -ArgumentList $a -PassThru
   if (-not $p.WaitForExit(150000)) { W "setup did not finish in 150s (a dialog is probably waiting): killed"; Stop-Process -Id $p.Id -Force; $script:fail++ }
-  $lf = Join-Path $env:TEMP $logname; if (Test-Path $lf) { Get-Content $lf -Encoding UTF8 | ForEach-Object { W "  setup-log: $_" } }
+  if (Test-Path $lf) { Get-Content $lf -Encoding UTF8 | ForEach-Object { W "  setup-log: $_" } }
   return $p.ExitCode
 }
 function StartHost($tag) {
@@ -69,7 +70,7 @@ function Ver($f) { try { return [Reflection.AssemblyName]::GetAssemblyName($f).V
 function FixedDrives { Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' -and (New-Object IO.DriveInfo $_.Root).DriveType -eq 'Fixed' } | ForEach-Object { $_.Root } }
 function SaveSql($sql, $base, $extra) {
   [IO.File]::WriteAllText("$tmp\w.sql", $sql, (New-Object Text.UTF8Encoding($false)))
-  return (C -H 'X-QS-Tool: 1' @extra --data-binary "@$tmp\w.sql" "http://127.0.0.1:$($script:port)/api/save?base=$base")
+  return (C -H 'X-QS-Tool: 1' -w '|http=%{http_code}' @extra --data-binary "@$tmp\w.sql" "http://127.0.0.1:$($script:port)/api/save?base=$base")
 }
 function Rev { try { return [int]((C "http://127.0.0.1:$($script:port)/api/rev") | ConvertFrom-Json).rev } catch { return -1 } }
 $seed = "BEGIN;DELETE FROM warehouses;INSERT INTO warehouses (id,name) VALUES (1,'$NAME_WH');INSERT INTO persons (id,name,type) VALUES (1,'$NAME_PE','customer');INSERT INTO items (code,name,grp,w_iqd) VALUES ('T1','$NAME_IT','G',1500);COMMIT;"
@@ -79,7 +80,7 @@ $ld = Get-Command sqllocaldb -ErrorAction SilentlyContinue
 if ($ld) { $ld = $ld.Source } else { $ld = Get-ChildItem 'C:\Program Files\Microsoft SQL Server\*\Tools\Binn\SqlLocalDB.exe' -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName }
 W "localdb tool: $ld"
 if ($ld) { & $ld create MSSQLLocalDB 2>&1 | Out-Null; & $ld start MSSQLLocalDB 2>&1 | ForEach-Object { W "  $_" } }
-try { $v = Sql "SELECT @@VERSION"; Ok ($v.Count -eq 1) ('SQL Server answers: ' + ($v[0][0] -split "`n")[0]) } catch { Ok $false "SQL Server answers: $($_.Exception.Message)" }
+try { $v = Sql "SELECT @@VERSION"; Ok ($v.Count -eq 1) ('SQL Server answers: ' + (($v[0][0] -split "`n")[0])) } catch { Ok $false "SQL Server answers: $($_.Exception.Message)" }
 W ("fixed drives: " + ((FixedDrives) -join ' '))
 foreach ($f in @($new, $old)) { foreach ($n in @($T.Setup, $T.Client)) { Ok (Test-Path "$f\$n") "package has $f\$n" } }
 $vOld = Ver "$old\$($T.Setup)"; $vNew = Ver "$new\$($T.Setup)"; W "old installer version: $vOld | new installer version: $vNew"
@@ -90,7 +91,7 @@ function CleanAll {
   $ce = Get-ChildItem $cdir -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1; if ($ce) { Start-Process $ce.FullName -ArgumentList '/uninstall', '/S' -Wait -ErrorAction SilentlyContinue }
   Start-Sleep 3
   Remove-Item $docs, $state, $inst, $cdir -Recurse -Force -ErrorAction SilentlyContinue
-  foreach ($r in (FixedDrives)) { Remove-Item (Join-Path $r $T.Root) -Recurse -Force -ErrorAction SilentlyContinue }
+  foreach ($r in (FixedDrives)) { Remove-Item (Join-Path $r $T.Root) -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item (Join-Path $r ($T.Key + '-Data')) -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # ================= PHASE 1: upgrade over the old version =================
@@ -109,14 +110,15 @@ try {
     $s = SaveSql $seed 0 @(); W "old save: $s"; Ok ($s -match '"rev":1') 'old edition saved fake data'
     $lo = C "http://127.0.0.1:$p/api/load"; [IO.File]::WriteAllText("$tmp\load-old.json", $lo, (New-Object Text.UTF8Encoding($false)))
     Ok ($lo.Contains($NAME_PE)) 'old edition returns the saved data'
-    $cfgTxt = if (Test-Path "$docs\$($T.Cfg)") { Get-Content "$docs\$($T.Cfg)" -Raw -Encoding UTF8 } else { '' }; Info ("old data folder $docs ; settings file present: " + [bool]$cfgTxt)
+    $script:dataDir = if (Test-Path "$inst\config.txt") { (Get-Content "$inst\config.txt" -Raw -Encoding UTF8).Trim() } else { $docs }; $script:cfgBefore = $script:dataDir
+    Info "old data folder: $($script:dataDir) ; settings file present: $(Test-Path "$($script:dataDir)\$($T.Cfg)")"
   }
   KillHost
   $c = RunSetup "$new\$($T.Setup)" @('/S', '/lan') 'qistas-setup.log'
   $ne = InstExe; Ok ($ne -ne '' -and (Ver $ne) -eq $vNew) "new version installed over the old one: $(Ver $ne)"
   $moved = @(FixedDrives | Where-Object { Test-Path (Join-Path $_ ($T.Root + '\qistas-id.txt')) })
   Ok ($moved.Count -eq 0) 'upgrade did NOT create a new data folder or move anything'
-  Ok (-not (Test-Path "$inst\config.txt") -or ((Get-Content "$inst\config.txt" -Raw).Trim() -eq '') -or ((Get-Content "$inst\config.txt" -Raw).Trim() -eq $docs)) 'data location setting unchanged by the upgrade'
+  $cfgAfter = if (Test-Path "$inst\config.txt") { (Get-Content "$inst\config.txt" -Raw -Encoding UTF8).Trim() } else { $docs }; Ok ($cfgAfter -eq $script:cfgBefore) "data location setting unchanged by the upgrade ($cfgAfter)"
   $p = StartHost 'p1-new'; Ok ($p -gt 0) 'new edition opens the old database with no warning dialog'
   if ($p) {
     $ln = C "http://127.0.0.1:$p/api/load"; [IO.File]::WriteAllText("$tmp\load-new.json", $ln, (New-Object Text.UTF8Encoding($false)))
@@ -124,8 +126,8 @@ try {
     Info ("load JSON byte-identical old vs new: " + ((Get-FileHash "$tmp\load-old.json").Hash -eq (Get-FileHash "$tmp\load-new.json").Hash))
     Ok ((Rev) -eq 1) 'revision number kept (1)'
     $s = SaveSql "BEGIN;INSERT INTO warehouses (id,name) VALUES (2,'after-upgrade');COMMIT;" 1 @(); Ok ($s -match '"rev":2') "save works after the upgrade: $s"
-    Ok (Test-Path "$docs\qistas-id.txt") 'identity file qistas-id.txt was added beside the settings file'
-    if (Test-Path "$docs\qistas-id.txt") { Get-Content "$docs\qistas-id.txt" -Encoding UTF8 | ForEach-Object { W "  id: $_" } }
+    Ok (Test-Path "$($script:dataDir)\qistas-id.txt") 'identity file qistas-id.txt was added beside the settings file'
+    if (Test-Path "$($script:dataDir)\qistas-id.txt") { Get-Content "$($script:dataDir)\qistas-id.txt" -Encoding UTF8 | ForEach-Object { W "  id: $_" } }
   }
 } catch { Ok $false "phase 1 exception: $($_.Exception.Message)" }
 KillHost; DropDb $DbUpg; CleanAll
