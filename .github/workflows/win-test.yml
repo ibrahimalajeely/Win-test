@@ -1,0 +1,61 @@
+name: win-test
+# Manual run, or a push to the working branch. Never runs for pull requests (strangers' PRs can't reach the secret).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'claude/**']
+    paths-ignore: ['README.md']
+permissions:
+  contents: read
+concurrency:
+  group: win-test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, ed: base }
+          - { os: windows-2025, ed: base }
+          - { os: windows-2022, ed: inst }
+          - { os: windows-2022, ed: reps }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Open the encrypted installers (key from the secret; nothing decrypted is ever uploaded)
+        shell: powershell
+        env:
+          PKGKEY: ${{ secrets.QISTAS_PKG_KEY }}
+        run: |
+          if (-not $env:PKGKEY) { Write-Host 'FAIL secret QISTAS_PKG_KEY is missing'; exit 1 }
+          $ssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
+          $tgz = Join-Path $env:RUNNER_TEMP 'p.tgz'; $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          & $ssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in installers.enc -out $tgz -pass env:PKGKEY
+          if ($LASTEXITCODE) { Write-Host 'FAIL could not open the package (wrong key?)'; exit 1 }
+          tar -xzf $tgz -C $pkg
+          Remove-Item $tgz
+          $bad = 0
+          Get-Content "$pkg\SHA256SUMS" | ForEach-Object {
+            $h, $f = $_ -split '\s+', 2; $f = $f.TrimStart('*', '.', '/')
+            $a = (Get-FileHash (Join-Path $pkg $f) -Algorithm SHA256).Hash.ToLower()
+            if ($a -ne $h) { Write-Host "FAIL hash mismatch $f"; $bad++ }
+          }
+          Write-Host ("package files checked, mismatches: $bad"); if ($bad) { exit 1 }
+      - name: Test
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci\test.ps1 -Ed ${{ matrix.ed }} -Pkg "$env:RUNNER_TEMP\pkg" -Out "$env:GITHUB_WORKSPACE\out"
+      - name: Summary
+        if: always()
+        shell: powershell
+        run: |
+          if (Test-Path out\results.txt) { Get-Content out\results.txt -Encoding UTF8 | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.ed }}-${{ matrix.os }}
+          path: |
+            out/results.txt
+            out/*-start-log.txt
